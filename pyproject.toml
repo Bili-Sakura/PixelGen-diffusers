@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pixelgen-diffusers"
+version = "0.1.0"
+description = "Native diffusers integration for PixelGen pixel diffusion models"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.5.0",
+    "torchvision",
+    "diffusers>=0.35.0",
+    "transformers>=4.45.0",
+    "accelerate",
+    "safetensors",
+    "numpy",
+    "pillow",
+    "gradio",
+    "huggingface_hub",
+    "einops",
+    "timm",
+    "lpips",
+]
+
+[project.optional-dependencies]
+train = [
+    "datasets",
+    "wandb",
+    "tensorboard",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["src*"]
+
+[tool.setuptools.package-dir]
+"" = "."
