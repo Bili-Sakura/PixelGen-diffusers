@@ -1,178 +1,56 @@
-#   vae:
-#     class_path: src.models.vae.LatentVAE
-#     init_args:
-#       precompute: true
-#       weight_path: /mnt/bn/wangshuai6/models/sd-vae-ft-ema/
-#   denoiser:
-#     class_path: src.models.denoiser.decoupled_improved_dit.DDT
-#     init_args:
-#       in_channels: 4
-#       patch_size: 2
-#       num_groups: 16
-#       hidden_size: &hidden_dim 1152
-#       num_blocks: 28
-#       num_encoder_blocks: 22
-#       num_classes: 1000
-#   conditioner:
-#     class_path: src.models.conditioner.LabelConditioner
-#     init_args:
-#       null_class: 1000
-#   diffusion_sampler:
-#     class_path: src.diffusion.stateful_flow_matching.sampling.EulerSampler
-#     init_args:
-#       num_steps: 250
-#       guidance: 3.0
-#       state_refresh_rate: 1
-#       guidance_interval_min: 0.3
-#       guidance_interval_max: 1.0
-#       timeshift: 1.0
-#       last_step: 0.04
-#       scheduler: *scheduler
-#       w_scheduler: src.diffusion.stateful_flow_matching.scheduling.LinearScheduler
-#       guidance_fn: src.diffusion.base.guidance.simple_guidance_fn
-#       step_fn: src.diffusion.stateful_flow_matching.sampling.ode_step_fn
-import random
-import os
-import torch
 import argparse
-from omegaconf import OmegaConf
-from src.models.autoencoder.base import fp2uint8
-from src.diffusion.base.guidance import simple_guidance_fn
-from src.diffusion.flow_matching.adam_sampling import AdamLMSamplerJiT
-from src.diffusion.flow_matching.scheduling import LinearScheduler
-from PIL import Image
+import os
+
 import gradio as gr
-import tempfile
+import torch
 from huggingface_hub import snapshot_download
 
-
-def instantiate_class(config):
-    kwargs = config.get("init_args", {})
-    class_module, class_name = config["class_path"].rsplit(".", 1)
-    module = __import__(class_module, fromlist=[class_name])
-    args_class = getattr(module, class_name)
-    return args_class(**kwargs)
-
-def load_model(weight_dict, denoiser):
-    prefix = "ema_denoiser."
-    for k, v in denoiser.state_dict().items():
-        try:
-            v.copy_(weight_dict["state_dict"][prefix + k])
-        except:
-            print(f"Failed to copy {prefix + k} to denoiser weight")
-    return denoiser
+from src.diffusers import PixelGenT2IPipeline
 
 
-class Pipeline:
-    def __init__(self, vae, denoiser, conditioner, resolution):
-        self.vae = vae.cuda()
-        self.denoiser = denoiser.cuda()
-        self.conditioner = conditioner.cuda()
-        self.conditioner.compile()
-        self.resolution = resolution
-        self.tmp_dir = tempfile.TemporaryDirectory(prefix="traj_gifs_")
-        # self.denoiser.compile()
+def load_pipeline(ckpt_path: str, model_id: str, text_encoder_path: str) -> PixelGenT2IPipeline:
+    if not os.path.exists(ckpt_path):
+        snapshot_download(repo_id=model_id, local_dir=ckpt_path)
+        ckpt_path = os.path.join(ckpt_path, "model.ckpt")
 
-    def __del__(self):
-        self.tmp_dir.cleanup()
+    pipeline = PixelGenT2IPipeline.from_pixelgen_checkpoint(
+        ckpt_path,
+        text_encoder_path=text_encoder_path,
+    )
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    return pipeline.to(device)
 
-    @torch.no_grad()
-    @torch.autocast(device_type="cuda", dtype=torch.bfloat16)
-    def __call__(self, y, neg_prompt, num_images, seed, image_height, image_width, num_steps, guidance, timeshift, order):
-        diffusion_sampler = AdamLMSamplerJiT(
-            order=order,
-            scheduler=LinearScheduler(),
-            guidance_fn=simple_guidance_fn,
-            num_steps=num_steps,
-            guidance=guidance,
-            timeshift=timeshift
+
+def build_demo(pipeline: PixelGenT2IPipeline):
+    @torch.inference_mode()
+    @torch.autocast(device_type="cuda" if torch.cuda.is_available() else "cpu", dtype=torch.bfloat16)
+    def generate(
+        prompt,
+        negative_prompt,
+        num_images,
+        seed,
+        image_height,
+        image_width,
+        num_steps,
+        guidance,
+        timeshift,
+        order,
+    ):
+        generator = torch.Generator(device="cpu").manual_seed(int(seed))
+        result = pipeline(
+            prompt=[prompt] * int(num_images),
+            negative_prompt=negative_prompt,
+            height=int(image_height),
+            width=int(image_width),
+            num_inference_steps=int(num_steps),
+            guidance_scale=float(guidance),
+            timeshift=float(timeshift),
+            adam_lm_order=int(order),
+            generator=generator,
         )
-        generator = torch.Generator(device="cpu").manual_seed(seed)
-        image_height = image_height // 32 * 32
-        image_width = image_width // 32 * 32
-        self.denoiser.decoder_patch_scaling_h = image_height / 512
-        self.denoiser.decoder_patch_scaling_w = image_width / 512
-        xT = torch.randn((num_images, 3, image_height, image_width), device="cpu", dtype=torch.float32,
-                         generator=generator)
-        xT = xT.to("cuda")
-        with torch.no_grad():
-            condition, uncondition = conditioner([y,]*num_images, {"negative_prompt": neg_prompt})
-
-
-        # Sample images:
-        samples, trajs = diffusion_sampler(denoiser, xT, condition, uncondition, return_x_trajs=True)
-
-        def decode_images(samples):
-            samples = vae.decode(samples)
-            samples = fp2uint8(samples)
-            samples = samples.permute(0, 2, 3, 1).cpu().numpy()
-            images = []
-            for i in range(len(samples)):
-                image = Image.fromarray(samples[i])
-                images.append(image)
-            return images
-
-        def decode_trajs(trajs):
-            cat_trajs = torch.stack(trajs, dim=0).permute(1, 0, 2, 3, 4)
-            animations = []
-            for i in range(cat_trajs.shape[0]):
-                frames = decode_images(
-                    cat_trajs[i]
-                )
-                # 生成唯一文件名（结合seed和样本索引，避免冲突）
-                gif_filename = f"{random.randint(0, 100000)}.gif"
-                gif_path = os.path.join(self.tmp_dir.name, gif_filename)
-                frames[0].save(
-                    gif_path,
-                    format="GIF",
-                    append_images=frames[1:],
-                    save_all=True,
-                    duration=200,
-                    loop=0
-                )
-                animations.append(gif_path)
-            return animations
-
-        images = decode_images(samples)
-        animations = decode_trajs(trajs)
-
-        return images, animations
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--config", type=str, default="configs_t2i/sft_res512.yaml")
-    parser.add_argument("--resolution", type=int, default=512)
-    parser.add_argument("--model_id", type=str, default="MCG-NJU/PixNerd-XXL-P16-T2I")
-    parser.add_argument("--ckpt_path", type=str, default="models")
-
-    args = parser.parse_args()
-    if not os.path.exists(args.ckpt_path):
-        snapshot_download(repo_id=args.model_id, local_dir=args.ckpt_path)
-        ckpt_path = os.path.join(args.ckpt_path, "model.ckpt")
-    else:
-        ckpt_path = args.ckpt_path
-
-    config = OmegaConf.load(args.config)
-    vae_config = config.model.vae
-    denoiser_config = config.model.denoiser
-    conditioner_config = config.model.conditioner
-
-    vae = instantiate_class(vae_config)
-    denoiser = instantiate_class(denoiser_config)
-    conditioner = instantiate_class(conditioner_config)
-
-
-    ckpt = torch.load(ckpt_path, map_location="cpu")
-    denoiser = load_model(ckpt, denoiser)
-    denoiser = denoiser.cuda()
-    vae = vae.cuda()
-    denoiser.eval()
-
-
-    pipeline = Pipeline(vae, denoiser, conditioner, args.resolution)
+        return result.images
 
     with gr.Blocks() as demo:
-        # gr.Markdown(f"config:{args.config}\n\n ckpt_path:{args.ckpt_path}")
         with gr.Row():
             with gr.Column(scale=1):
                 num_steps = gr.Slider(minimum=1, maximum=100, step=1, label="num steps", value=25)
@@ -188,21 +66,27 @@ if __name__ == "__main__":
             with gr.Column(scale=2):
                 btn = gr.Button("Generate")
                 output_sample = gr.Gallery(label="Images", columns=2, rows=2)
-            with gr.Column(scale=2):
-                output_trajs = gr.Gallery(label="Trajs of Diffusion", columns=2, rows=2)
 
-        btn.click(fn=pipeline,
-                  inputs=[
-                      label,
-                      neg_label,
-                      num_images,
-                      seed,
-                      image_height,
-                      image_width,
-                      num_steps,
-                      guidance,
-                      timeshift,
-                      order
-                  ], outputs=[output_sample, output_trajs])
-    # demo.launch(server_name="0.0.0.0", server_port=23231)
-    demo.launch(share=True, server_name="0.0.0.0", server_port=23231)
+        btn.click(
+            fn=generate,
+            inputs=[label, neg_label, num_images, seed, image_height, image_width, num_steps, guidance, timeshift, order],
+            outputs=[output_sample],
+        )
+    return demo
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--model_id", type=str, default="MCG-NJU/PixNerd-XXL-P16-T2I")
+    parser.add_argument("--ckpt_path", type=str, default="models")
+    parser.add_argument("--text_encoder_path", type=str, default="Qwen/Qwen3-1.7B")
+    parser.add_argument("--server_port", type=int, default=23231)
+    args = parser.parse_args()
+
+    ckpt_path = args.ckpt_path
+    if os.path.isdir(ckpt_path) and os.path.exists(os.path.join(ckpt_path, "model.ckpt")):
+        ckpt_path = os.path.join(ckpt_path, "model.ckpt")
+
+    pipeline = load_pipeline(ckpt_path, args.model_id, args.text_encoder_path)
+    demo = build_demo(pipeline)
+    demo.launch(share=True, server_name="0.0.0.0", server_port=args.server_port)
