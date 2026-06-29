@@ -7,7 +7,6 @@ from diffusers.pipelines.pipeline_utils import DiffusionPipeline, ImagePipelineO
 from diffusers.utils.torch_utils import randn_tensor
 from transformers import Qwen2Tokenizer, Qwen3Model
 
-from ...models.autoencoders.autoencoder_pixel import PixelAutoencoder
 from ...models.transformers.transformer_jit_t2i import JiTTransformer2DT2IModel
 from ...schedulers.scheduling_pixelgen import PixelGenScheduler
 
@@ -21,7 +20,6 @@ class PixelGenT2IPipeline(DiffusionPipeline):
         text_encoder: Qwen3Model,
         tokenizer: Qwen2Tokenizer,
         scheduler: PixelGenScheduler | None = None,
-        vae: PixelAutoencoder | None = None,
     ):
         super().__init__()
         self.register_modules(
@@ -29,7 +27,6 @@ class PixelGenT2IPipeline(DiffusionPipeline):
             text_encoder=text_encoder,
             tokenizer=tokenizer,
             scheduler=scheduler or PixelGenScheduler(solver="adam_lm"),
-            vae=vae or PixelAutoencoder(),
         )
 
     @classmethod
@@ -108,7 +105,8 @@ class PixelGenT2IPipeline(DiffusionPipeline):
             z_in = z_value
             hidden = encoder_hidden_states
 
-        t_batch = t.flatten().expand(z_in.shape[0])
+        t = t.to(device=z_value.device, dtype=torch.float64)
+        t_batch = t.flatten().expand(z_in.shape[0]).to(dtype=z_in.dtype)
         x_pred = self.transformer(
             z_in, timestep=t_batch, encoder_hidden_states=hidden, scale_h=scale_h, scale_w=scale_w
         ).sample
@@ -117,10 +115,8 @@ class PixelGenT2IPipeline(DiffusionPipeline):
         if not do_classifier_free_guidance:
             return v
 
-        v_cond, v_uncond = v.chunk(2, dim=0)
-        interval_mask = t < guidance_interval_max
-        if guidance_interval_min != 0.0:
-            interval_mask = interval_mask & (t > guidance_interval_min)
+        v_uncond, v_cond = v.chunk(2, dim=0)
+        interval_mask = (t > guidance_interval_min) & (t < guidance_interval_max)
         scale = torch.where(
             interval_mask,
             torch.tensor(guidance_scale, device=z_value.device, dtype=z_value.dtype),
@@ -152,7 +148,7 @@ class PixelGenT2IPipeline(DiffusionPipeline):
             adam_lm_order=adam_lm_order,
         )
         batch_size = latents.shape[0]
-        t_cur = torch.zeros(batch_size, device=device, dtype=latents.dtype)
+        t_cur = torch.zeros(batch_size, device=device, dtype=torch.float64)
         velocity_history: list[torch.Tensor] = []
 
         for i in self.progress_bar(range(num_inference_steps)):
@@ -164,7 +160,7 @@ class PixelGenT2IPipeline(DiffusionPipeline):
             )
             velocity_history.append(v)
             latents = self.scheduler.apply_adam_lm_step(latents, velocity_history, i)
-            t_cur = t_cur + self.scheduler.timedeltas[i]
+            t_cur = t_cur + self.scheduler.timedeltas[i].to(dtype=torch.float64)
 
         return latents
 
@@ -179,8 +175,8 @@ class PixelGenT2IPipeline(DiffusionPipeline):
         guidance_interval_min: float = 0.0,
         guidance_interval_max: float = 1.0,
         num_inference_steps: int = 25,
-        timeshift: float = 3.0,
-        adam_lm_order: int = 2,
+        timeshift: Optional[float] = None,
+        adam_lm_order: Optional[int] = None,
         generator: Optional[Union[torch.Generator, List[torch.Generator]]] = None,
         output_type: Optional[str] = "pil",
         return_dict: bool = True,
@@ -194,6 +190,8 @@ class PixelGenT2IPipeline(DiffusionPipeline):
         width = width // 32 * 32
         scale_h = height / self.transformer.config.sample_size
         scale_w = width / self.transformer.config.sample_size
+        shift = timeshift if timeshift is not None else self.scheduler.config.timeshift
+        order = adam_lm_order if adam_lm_order is not None else self.scheduler.config.adam_lm_order
 
         cond, uncond = self.encode_prompt(prompt, negative_prompt)
         do_cfg = guidance_scale > 1.0
@@ -210,11 +208,10 @@ class PixelGenT2IPipeline(DiffusionPipeline):
             latents, cond, uncond,
             num_inference_steps, do_cfg, guidance_scale,
             guidance_interval_min, guidance_interval_max,
-            timeshift, adam_lm_order, scale_h, scale_w,
+            shift, order, scale_h, scale_w,
         )
 
-        images_pt = self.vae.decode(latents.float())
-        images_pt = ((images_pt.clamp(-1, 1) + 1.0) / 2.0).cpu()
+        images_pt = ((latents.float().clamp(-1, 1) + 1.0) / 2.0).cpu()
         if output_type == "pt":
             images = images_pt
         elif output_type == "np":

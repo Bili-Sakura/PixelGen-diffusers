@@ -6,7 +6,6 @@ Native [diffusers](https://github.com/huggingface/diffusers) integration for [Pi
 
 - `src/diffusers/models/transformers/transformer_jit.py`: `JiTTransformer2DModel` for class-conditional ImageNet generation.
 - `src/diffusers/models/transformers/transformer_jit_t2i.py`: `JiTTransformer2DT2IModel` for text-to-image generation.
-- `src/diffusers/models/autoencoders/autoencoder_pixel.py`: `PixelAutoencoder` identity pixel autoencoder.
 - `src/diffusers/schedulers/scheduling_pixelgen.py`: `PixelGenScheduler` with Euler, Heun, and Adam-LM flow-matching solvers.
 - `src/diffusers/pipelines/pixelgen/pipeline_pixelgen_c2i.py`: `PixelGenC2IPipeline` for class-to-image.
 - `src/diffusers/pipelines/pixelgen/pipeline_pixelgen_t2i.py`: `PixelGenT2IPipeline` for text-to-image.

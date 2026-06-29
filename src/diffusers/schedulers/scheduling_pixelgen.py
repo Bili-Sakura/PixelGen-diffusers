@@ -73,11 +73,11 @@ class PixelGenScheduler(SchedulerMixin, ConfigMixin):
             last_step = 1.0 / num_inference_steps
 
         self.num_inference_steps = num_inference_steps
-        timesteps = torch.linspace(0.0, 1.0 - last_step, num_inference_steps, device=device, dtype=torch.float32)
-        timesteps = torch.cat([timesteps, torch.tensor([1.0], device=device, dtype=torch.float32)], dim=0)
+        timesteps = torch.linspace(0.0, 1.0 - last_step, num_inference_steps, device=device, dtype=torch.float64)
+        timesteps = torch.cat([timesteps, torch.tensor([1.0], device=device, dtype=torch.float64)], dim=0)
         self.timesteps = shift_respace_fn(timesteps, self.config.timeshift)
         self.timedeltas = self.timesteps[1:] - self.timesteps[:-1]
-        sigma_grid = torch.linspace(0.0, 1.0, num_inference_steps, device=device, dtype=torch.float32)
+        sigma_grid = torch.linspace(0.0, 1.0, num_inference_steps, device=device, dtype=torch.float64)
         self.sigmas = (1.0 - sigma_grid).tolist()
         self._step_index = 0
 
@@ -130,7 +130,7 @@ class PixelGenScheduler(SchedulerMixin, ConfigMixin):
 
         t = self.timesteps[step_index]
         t_next = self.timesteps[step_index + 1]
-        dt = t_next - t
+        dt = (t_next - t).to(dtype=sample.dtype)
 
         if self.config.solver == "heun" and model_output_next is not None:
             prev_sample = sample + dt * 0.5 * (model_output + model_output_next)
@@ -149,11 +149,12 @@ class PixelGenScheduler(SchedulerMixin, ConfigMixin):
         x_pred: torch.Tensor,
         timestep: Union[float, torch.Tensor],
     ) -> torch.Tensor:
-        t = torch.as_tensor(timestep, device=sample.device, dtype=sample.dtype)
+        t = torch.as_tensor(timestep, device=sample.device, dtype=torch.float64)
         while t.ndim < sample.ndim:
             t = t.unsqueeze(-1)
         denom = (1.0 - t).clamp_min(self.config.t_eps)
-        return (x_pred - sample) / denom
+        velocity = (x_pred.to(torch.float64) - sample.to(torch.float64)) / denom
+        return velocity.to(dtype=sample.dtype)
 
     def apply_adam_lm_step(
         self,
@@ -165,8 +166,8 @@ class PixelGenScheduler(SchedulerMixin, ConfigMixin):
             raise ValueError("Adam-LM coefficients not initialized. Call set_timesteps with solver='adam_lm'.")
         coeffs = self.solver_coeffs[step_index]
         order = len(coeffs)
-        v = torch.zeros_like(sample)
+        v = torch.zeros_like(sample, dtype=torch.float64)
         for j, coeff in enumerate(coeffs):
-            v = v + coeff * velocity_history[-order:][j]
-        dt = self.timedeltas[step_index]
-        return sample + dt * v
+            v = v + coeff * velocity_history[-order:][j].to(torch.float64)
+        dt = self.timedeltas[step_index].to(device=sample.device, dtype=torch.float64)
+        return (sample.to(torch.float64) + dt * v).to(dtype=sample.dtype)

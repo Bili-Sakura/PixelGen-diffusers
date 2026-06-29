@@ -8,7 +8,6 @@ import torch
 from diffusers.pipelines.pipeline_utils import DiffusionPipeline, ImagePipelineOutput
 from diffusers.utils.torch_utils import randn_tensor
 
-from ...models.autoencoders.autoencoder_pixel import PixelAutoencoder
 from ...models.transformers.transformer_jit import JiTTransformer2DModel
 from ...schedulers.scheduling_pixelgen import PixelGenScheduler
 
@@ -26,14 +25,12 @@ class PixelGenC2IPipeline(DiffusionPipeline):
         self,
         transformer: JiTTransformer2DModel,
         scheduler: PixelGenScheduler | None = None,
-        vae: PixelAutoencoder | None = None,
         id2label: Optional[Dict[Union[int, str], str]] = None,
     ):
         super().__init__()
         self.register_modules(
             transformer=transformer,
             scheduler=scheduler or PixelGenScheduler(),
-            vae=vae or PixelAutoencoder(),
         )
         self._id2label = self._normalize_id2label(id2label)
         self.labels = self._build_label2id(self._id2label)
@@ -66,9 +63,8 @@ class PixelGenC2IPipeline(DiffusionPipeline):
             except Exception:
                 scheduler = PixelGenScheduler(**scheduler_kwargs)
 
-            vae = PixelAutoencoder()
             id2label = cls._read_id2label_from_model_index(str(base_path))
-            return cls(transformer=transformer, scheduler=scheduler, vae=vae, id2label=id2label)
+            return cls(transformer=transformer, scheduler=scheduler, id2label=id2label)
 
     @classmethod
     def from_pixelgen_checkpoint(
@@ -263,8 +259,7 @@ class PixelGenC2IPipeline(DiffusionPipeline):
             guidance_interval_min, guidance_interval_max, solver, shift,
         )
 
-        images_pt = self.vae.decode(latents.float())
-        images_pt = ((images_pt.clamp(-1, 1) + 1.0) / 2.0).cpu()
+        images_pt = ((latents.float().clamp(-1, 1) + 1.0) / 2.0).cpu()
         if output_type == "pt":
             images = images_pt
         elif output_type == "np":

@@ -39,6 +39,7 @@ def remap_t2i_state_dict(state_dict: Dict[str, torch.Tensor]) -> Dict[str, torch
                 new_key = new_key[len(prefix) :]
                 break
         new_key = new_key.replace(".adaLN_modulation.1.", ".adaLN_modulation.")
+        new_key = new_key.replace(".adaLN_modulation.0.", ".adaLN_modulation.")
         remapped[new_key] = value
     return remapped
 
@@ -106,19 +107,19 @@ class JiTT2ITimestepEmbedder(nn.Module):
         self.frequency_embedding_size = frequency_embedding_size
 
     @staticmethod
-    def timestep_embedding(t, dim, max_period=10000):
+    def timestep_embedding(t, dim, max_period=10):
         half = dim // 2
-        freqs = torch.exp(-math.log(max_period) * torch.arange(start=0, end=half, dtype=torch.float32) / half).to(
-            device=t.device
+        freqs = torch.exp(
+            -math.log(max_period) * torch.arange(start=0, end=half, dtype=torch.float32, device=t.device) / half
         )
-        args = t[:, None].float() * freqs[None]
+        args = t[..., None].float() * freqs[None, ...]
         embedding = torch.cat([torch.cos(args), torch.sin(args)], dim=-1)
         if dim % 2:
             embedding = torch.cat([embedding, torch.zeros_like(embedding[:, :1])], dim=-1)
-        return embedding
+        return embedding.to(dtype=t.dtype)
 
     def forward(self, t, dtype=None):
-        t_freq = self.timestep_embedding(t, self.frequency_embedding_size)
+        t_freq = self.timestep_embedding(t.reshape(-1), self.frequency_embedding_size)
         if dtype is not None:
             t_freq = t_freq.to(dtype=dtype)
         return self.mlp(t_freq)
@@ -200,9 +201,8 @@ class JiTT2ITextRefineAttention(nn.Module):
 
 
 class JiTT2ISwiGLU(nn.Module):
-    def __init__(self, dim, hidden_dim, drop=0.0, bias=True):
+    def __init__(self, dim, hidden_dim, drop=0.0, bias=False):
         super().__init__()
-        hidden_dim = int(hidden_dim * 2 / 3)
         self.w12 = nn.Linear(dim, 2 * hidden_dim, bias=bias)
         self.w3 = nn.Linear(hidden_dim, dim, bias=bias)
         self.ffn_dropout = nn.Dropout(drop)
